@@ -12,9 +12,33 @@ let cachedMasterKey: Buffer | null = null;
 export function getDataDir(): string {
   const dir = path.resolve(/* turbopackIgnore: true */ process.cwd(), process.env.KEYSTASH_DATA_DIR || 'data');
   if (!fs.existsSync(dir)) {
-    fs.mkdirSync(dir, { recursive: true });
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
   }
   return dir;
+}
+
+/** Accepts 64 hex characters, or 32 raw characters for the environment variable. */
+function parseMasterKey(raw: string, allowRaw: boolean): Buffer {
+  if (/^[0-9a-f]{64}$/i.test(raw)) return Buffer.from(raw, 'hex');
+  const bytes = Buffer.from(raw, 'utf8');
+  if (allowRaw && bytes.length === KEY_LENGTH) return bytes;
+  // Never fall back to another key: new secrets would be encrypted with one
+  // key and the existing ones with another.
+  throw new Error('The KeyStash master key must be 64 hexadecimal characters.');
+}
+
+function masterKeyPath(): string {
+  return path.join(getDataDir(), 'master.key');
+}
+
+/** False when the next `getMasterKey()` would generate a brand new key. */
+export function hasMasterKey(): boolean {
+  return Boolean(
+    cachedMasterKey ||
+      process.env.KEYSTASH_MASTER_KEY ||
+      process.env.APP_ENCRYPTION_KEY ||
+      fs.existsSync(masterKeyPath()),
+  );
 }
 
 export function getMasterKey(): Buffer {
@@ -22,37 +46,23 @@ export function getMasterKey(): Buffer {
     return cachedMasterKey;
   }
 
-  // 1. Check environment variable override
+  // 1. Environment variable override
   const envKey = process.env.KEYSTASH_MASTER_KEY || process.env.APP_ENCRYPTION_KEY;
   if (envKey) {
-    if (envKey.length === 64) {
-      cachedMasterKey = Buffer.from(envKey, 'hex');
-      return cachedMasterKey;
-    }
-    if (envKey.length === 32) {
-      cachedMasterKey = Buffer.from(envKey, 'utf8');
-      return cachedMasterKey;
-    }
-  }
-
-  // 2. Read or generate from persistent data volume
-  const dataDir = getDataDir();
-  const keyPath = path.join(dataDir, 'master.key');
-
-  if (fs.existsSync(keyPath)) {
-    const hex = fs.readFileSync(keyPath, 'utf8').trim();
-    cachedMasterKey = Buffer.from(hex, 'hex');
+    cachedMasterKey = parseMasterKey(envKey.trim(), true);
     return cachedMasterKey;
   }
 
-  // Generate a cryptographically secure 256-bit random key
-  const newKey = randomBytes(KEY_LENGTH);
-  fs.writeFileSync(keyPath, newKey.toString('hex') + '\n', { mode: 0o600 });
-  try {
-    fs.chmodSync(keyPath, 0o600);
-  } catch {
-    // Ignore on filesystems that do not support POSIX chmod
+  // 2. Persistent data volume
+  const keyPath = masterKeyPath();
+  if (fs.existsSync(keyPath)) {
+    cachedMasterKey = parseMasterKey(fs.readFileSync(keyPath, 'utf8').trim(), false);
+    return cachedMasterKey;
   }
+
+  // 3. First start: generate a random 256-bit key. `wx` never overwrites a file.
+  const newKey = randomBytes(KEY_LENGTH);
+  fs.writeFileSync(keyPath, newKey.toString('hex') + '\n', { mode: 0o600, flag: 'wx' });
 
   cachedMasterKey = newKey;
   return cachedMasterKey;
@@ -94,7 +104,7 @@ export function decryptSecret(payload: string, masterKey = getMasterKey()): stri
     throw new Error('Invalid IV or auth tag length.');
   }
 
-  const decipher = createDecipheriv(ALGORITHM, masterKey, iv);
+  const decipher = createDecipheriv(ALGORITHM, masterKey, iv, { authTagLength: TAG_LENGTH });
   decipher.setAuthTag(tag);
 
   let decrypted = decipher.update(ciphertextHex, 'hex', 'utf8');

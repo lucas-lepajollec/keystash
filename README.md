@@ -22,25 +22,16 @@ KeyStash is **not** an enterprise secrets engine like HashiCorp Vault or Infisic
 ## 2. Product preview
 
 ```text
-┌──────────────────────────────────────────────────────────────────────────────┐
-│  ⬡ KeyStash  8 secrets                              EN   ☀   🔒  + New secret │
-│                                                                              │
-│  ⌕  Search secrets, categories, tags or notes                   /   Ctrl K   │
-│                                                                              │
-│  All 8    AI 2    Development 3    Infrastructure 2    Media 1               │
-│                                                                              │
-│  Forgejo  Development                            fgo••••••••1a0b  👁  Copy  ⋯ │
-│  Self-hosted git server access token                                        │
-│  #self-hosted #git                                                          │
-│  ──────────────────────────────────────────────────────────────────────────  │
-│  Cloudflare  Infrastructure                    clf••••••••9876  👁  Copy  ⋯ │
-│  Global API token with DNS Edit Zone permissions                            │
-│  #dns #zones                                                                 │
-│  ──────────────────────────────────────────────────────────────────────────  │
-│  Anthropic  AI                               sk-ant-••••••••6789  👁  Copy  ⋯ │
-│  API key with Claude 3.7 Sonnet access                                      │
-│  #production #claude-3-7                                                    │
-└──────────────────────────────────────────────────────────────────────────────┘
+  ⚿ KeyStash                                          ☀  ⚙  🔒  [+ New secret]
+
+  ▐ All             8 ▌   ⌕  Search secrets, categories, tags…   /   [Reveal all]
+    AI              2    ┌──────────────────────────────────────────────────────┐
+    Development     3    │ Forgejo  Development      fgo••••••••1a0b  👁  [Copy] ⋯ │
+    Infrastructure  2    │ Git server token · #git                              │
+    Media           1    ├──────────────────────────────────────────────────────┤
+                         │ Cloudflare  Infrastructure clf••••••••9876 👁 [Copy] ⋯ │
+  Updated 3 days ago     │ DNS edit permissions · #dns #zones                   │
+                         └──────────────────────────────────────────────────────┘
 ```
 
 ## 3. Highlights
@@ -48,7 +39,8 @@ KeyStash is **not** an enterprise secrets engine like HashiCorp Vault or Infisic
 - **Instant zero-latency copy**: Copy your token to clipboard in 1 click with instantaneous visual confirmation.
 - **Fast keyboard navigation**: Focus search with `/` or `Ctrl+K` (`Cmd+K`), close panels with `Escape`, create with `N`, navigate rows with arrow keys and copy with `Enter`.
 - **Calm, distraction-free UI**: Inspired by the serene aesthetics of Linear, Raycast, and 1Password. Polished graphite dark mode and crisp light mode, both meeting WCAG AA contrast.
-- **Reveal on demand**: Values stay masked until you explicitly reveal them, then re-mask automatically after 15 seconds.
+- **Reveal on demand**: Values stay masked until you explicitly reveal them, then re-mask automatically after a delay you choose (15 seconds by default).
+- **Settings in the app**: Change the master password, lock automatically after inactivity, choose how long you stay signed in, sign out your other devices, and pick the theme and language.
 - **Accessible by construction**: Full keyboard reach, visible focus rings, semantic landmarks, screen-reader labels on every control, and reduced-motion support.
 - **Encrypted at rest**: Secrets encrypted with **AES-256-GCM**. Encryption master key strictly separated from the SQLite database.
 - **Argon2id authentication**: Local master password hashing with rate-limited login protection.
@@ -69,6 +61,8 @@ services:
       - "2509:2509"
     volumes:
       - ./data:/app/data
+    cap_drop:
+      - ALL
     security_opt:
       - no-new-privileges:true
     restart: unless-stopped
@@ -80,7 +74,7 @@ Start the container:
 docker compose up -d
 ```
 
-Open `http://<your-nas-or-server-ip>:2509` in your browser and set your master password on first launch.
+Open `http://<your-nas-or-server-ip>:2509` in your browser and set your master password (12 characters or more) on first launch.
 
 ## 5. Configuration and persistence
 
@@ -104,7 +98,12 @@ KeyStash is zero-configuration by default. All data is persisted in the `./data`
 - **AES-256-GCM**: Each secret is encrypted with an isolated 12-byte initialization vector (IV) and a 16-byte authentication tag. Ciphertext cannot be tampered with undetected.
 - **Key Separation**: The master encryption key is never written inside `keystash.db`.
 - **Masked Previews**: Values are never revealed unmasked in list views unless explicitly toggled by the user.
-- **Rate Limiting**: Brute-force protection limits failed login attempts from client IPs.
+- **The master password protects access, not the files**: Secrets are encrypted with `master.key`, not with your password. Anyone who can read both `keystash.db` and `master.key` can decrypt them, so protect the data directory and its backups. Changing the password does not re-encrypt the secrets.
+- **Back up both files together**: `keystash.db` is useless without the matching `master.key`.
+- **Rate Limiting**: 5 failed attempts per client address and 30 in total every 15 minutes. The total also covers callers that forge their address.
+- **Sessions**: Stored hashed, revoked when the password changes, and ended by the server after the auto-lock delay. The cookie is `Secure` when a reverse proxy sends `X-Forwarded-Proto: https`.
+- **Browser protections**: A nonce-based Content-Security-Policy, no framing, no caching of API answers, and refusal of writes coming from another origin, including another app on the same machine.
+- **Prefer HTTPS**: Over plain HTTP, the password and the values cross your network unencrypted, and browsers send the session cookie to every app on the same address, whatever its port.
 - **Scope & Limitations**: KeyStash is a personal single-user vault. It intentionally omits team RBAC, multi-tenant billing, automated cloud rotations, and webhook integrations.
 
 ## 7. Architecture

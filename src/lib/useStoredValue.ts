@@ -82,11 +82,14 @@ export function useStoredValue<T>(
   return [current, set];
 }
 
+export const THEMES = ['system', 'light', 'dark'] as const;
+export type Theme = (typeof THEMES)[number];
+
 /** Dark is the default everywhere; the layout bootstrap script agrees. */
-export const themeCodec: Codec<boolean> = {
-  decode: (raw) => (raw === null ? true : raw === 'dark'),
-  encode: (value) => (value ? 'dark' : 'light'),
-  serverDefault: true,
+export const themeCodec: Codec<Theme> = {
+  decode: (raw) => (THEMES.includes(raw as Theme) ? (raw as Theme) : 'dark'),
+  encode: (value) => value,
+  serverDefault: 'dark',
 };
 
 export function localeCodec(valid: readonly string[]): Codec<string> {

@@ -16,7 +16,7 @@ RUN npm run build
 FROM node:22-alpine AS runner
 WORKDIR /app
 
-RUN apk add --no-cache libc6-compat curl
+RUN apk add --no-cache libc6-compat
 
 ENV NODE_ENV=production
 ENV NEXT_TELEMETRY_DISABLED=1
@@ -40,6 +40,6 @@ USER nextjs
 EXPOSE 2509
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
-  CMD curl -f http://127.0.0.1:2509/api/health || exit 1
+  CMD wget -q -O /dev/null http://127.0.0.1:2509/api/health || exit 1
 
 CMD ["node", "server.js"]

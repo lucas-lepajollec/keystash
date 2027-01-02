@@ -7,14 +7,16 @@ import {
   getConfig,
   isSetupComplete,
   saveSession,
-  isSessionValid,
+  touchSession,
+  countOtherSessions,
+  deleteOtherSessions,
+  capSessions,
   deleteSession,
   createSecret,
   getAllSecrets,
   getSecretById,
   updateSecret,
   deleteSecret,
-  getCategories,
 } from '@/lib/db';
 
 describe('Database Module', () => {
@@ -42,11 +44,45 @@ describe('Database Module', () => {
     const tokenHash = 'test_token_hash_abc';
     saveSession(tokenHash, 3600); // 1 hour
 
-    expect(isSessionValid(tokenHash)).toBe(true);
-    expect(isSessionValid('non_existent')).toBe(false);
+    expect(touchSession(tokenHash)).toBe(true);
+    expect(touchSession('non_existent')).toBe(false);
 
     deleteSession(tokenHash);
-    expect(isSessionValid(tokenHash)).toBe(false);
+    expect(touchSession(tokenHash)).toBe(false);
+  });
+
+  it('should drop a session that stayed idle longer than the auto-lock delay', () => {
+    saveSession('idle', 3600);
+    db.prepare('UPDATE sessions SET last_seen_at = ?').run(Date.now() - 10 * 60_000);
+
+    expect(touchSession('idle', 15 * 60_000)).toBe(true); // also records activity
+    db.prepare('UPDATE sessions SET last_seen_at = ?').run(Date.now() - 10 * 60_000);
+    expect(touchSession('idle', 5 * 60_000)).toBe(false);
+    expect(touchSession('idle')).toBe(false); // deleted, not just refused
+  });
+
+  it('should sign out other sessions and shorten open ones', () => {
+    saveSession('mine', 3600);
+    saveSession('phone', 3600);
+    expect(countOtherSessions('mine')).toBe(1);
+    deleteOtherSessions('mine');
+    expect(touchSession('phone')).toBe(false);
+    expect(touchSession('mine')).toBe(true);
+
+    capSessions(0);
+    expect(touchSession('mine')).toBe(false);
+  });
+
+  it('should add the activity column to a vault created by 0.1.0', () => {
+    const old = new Database(':memory:');
+    old.exec(
+      'CREATE TABLE sessions (token_hash TEXT PRIMARY KEY, expires_at INTEGER NOT NULL, created_at INTEGER NOT NULL)',
+    );
+    old.prepare('INSERT INTO sessions VALUES (?, ?, ?)').run('kept', Date.now() + 60_000, 42);
+    initSchema(old);
+    initSchema(old);
+    expect(old.prepare('SELECT last_seen_at FROM sessions').get()).toEqual({ last_seen_at: 42 });
+    old.close();
   });
 
   it('should perform CRUD operations on secrets', () => {
@@ -77,9 +113,6 @@ describe('Database Module', () => {
     });
     expect(updated?.name).toBe('Anthropic Key Updated');
     expect(updated?.notes).toBe('New note');
-
-    const categories = getCategories();
-    expect(categories).toContain('AI');
 
     const deleted = deleteSecret(secret.id);
     expect(deleted).toBe(true);

@@ -1,32 +1,29 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { isSetupComplete, setConfig, saveSession } from '@/lib/db';
-import { hashPassword, generateSessionToken, hashSessionToken, setSessionCookie, SESSION_TTL_SECONDS } from '@/lib/auth';
+import { generateSessionToken, hashPassword, hashSessionToken, setSessionCookie } from '@/lib/auth';
+import { isSetupComplete, replacePassword } from '@/lib/db';
+import { isAcceptablePassword } from '@/lib/settings';
+import { getSettings } from '@/lib/vault';
+
+const alreadyDone = () =>
+  NextResponse.json({ error: 'Vault is already initialized.' }, { status: 400 });
 
 export async function POST(request: NextRequest) {
-  if (isSetupComplete()) {
-    return NextResponse.json({ error: 'Vault is already initialized.' }, { status: 400 });
+  if (isSetupComplete()) return alreadyDone();
+
+  const body = await request.json().catch(() => null);
+  if (!isAcceptablePassword(body?.password)) {
+    return NextResponse.json({ error: 'Password is too short or too long.' }, { status: 400 });
   }
 
-  try {
-    const body = await request.json();
-    const { password } = body;
+  const passwordHash = await hashPassword(body.password);
+  // Hashing takes a moment: another request may have finished the setup.
+  if (isSetupComplete()) return alreadyDone();
 
-    if (typeof password !== 'string' || password.length < 8) {
-      return NextResponse.json({ error: 'Password must be at least 8 characters.' }, { status: 400 });
-    }
+  const token = generateSessionToken();
+  const ttl = getSettings().sessionDays * 86_400;
+  replacePassword(passwordHash, hashSessionToken(token), ttl);
 
-    const passwordHash = await hashPassword(password);
-    setConfig('master_password_hash', passwordHash);
-
-    // Create session and set cookie
-    const token = generateSessionToken();
-    const tokenHash = hashSessionToken(token);
-    saveSession(tokenHash, SESSION_TTL_SECONDS);
-
-    const response = NextResponse.json({ success: true });
-    setSessionCookie(response, token);
-    return response;
-  } catch {
-    return NextResponse.json({ error: 'Failed to initialize vault.' }, { status: 500 });
-  }
+  const response = NextResponse.json({ success: true });
+  setSessionCookie(request, response, token, ttl);
+  return response;
 }

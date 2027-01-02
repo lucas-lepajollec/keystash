@@ -1,4 +1,5 @@
 import type { Metadata, Viewport } from 'next';
+import { headers } from 'next/headers';
 import { Geist, Geist_Mono } from 'next/font/google';
 import './globals.css';
 
@@ -38,13 +39,16 @@ export const viewport: Viewport = {
  * Applies the stored theme before first paint so light-mode users never
  * get a dark flash. Kept inline and dependency-free on purpose.
  */
-const THEME_BOOTSTRAP = `(function(){try{var t=localStorage.getItem('keystash_theme');if(t==='light'){document.documentElement.classList.remove('dark')}else{document.documentElement.classList.add('dark')}}catch(e){document.documentElement.classList.add('dark')}})();`;
+const THEME_BOOTSTRAP = `(function(){var t='dark';try{t=localStorage.getItem('keystash_theme')||t}catch(e){}var d=t==='light'?false:t==='system'?matchMedia('(prefers-color-scheme: dark)').matches:true;document.documentElement.classList.toggle('dark',d)})();`;
 
-export default function RootLayout({
+export default async function RootLayout({
   children,
 }: {
   children: React.ReactNode;
 }) {
+  // Set by `src/proxy.ts`; the policy refuses inline scripts without it.
+  const nonce = (await headers()).get('x-nonce') ?? undefined;
+
   return (
     <html
       lang="en"
@@ -52,7 +56,7 @@ export default function RootLayout({
       suppressHydrationWarning
     >
       <head>
-        <script dangerouslySetInnerHTML={{ __html: THEME_BOOTSTRAP }} />
+        <script nonce={nonce} suppressHydrationWarning dangerouslySetInnerHTML={{ __html: THEME_BOOTSTRAP }} />
       </head>
       <body className="min-h-dvh bg-canvas text-ink antialiased">{children}</body>
     </html>

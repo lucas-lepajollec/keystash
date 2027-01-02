@@ -1,16 +1,17 @@
 'use client';
 
 import React, { useState } from 'react';
-import { KeyRound } from 'lucide-react';
 import type { Locale, Translations } from '@/lib/i18n';
+import { MIN_PASSWORD_LENGTH } from '@/lib/settings';
+import type { Theme } from '@/lib/useStoredValue';
 import { AuthShell } from './AuthShell';
+import { PasswordField } from './PasswordField';
 
 interface SetupViewProps {
   t: Translations;
   currentLocale: Locale;
   onLocaleChange: (loc: Locale) => void;
-  isDark: boolean;
-  onToggleTheme: () => void;
+  onThemeChange: (theme: Theme) => void;
   onSetupSuccess: () => void;
 }
 
@@ -18,8 +19,7 @@ export const SetupView: React.FC<SetupViewProps> = ({
   t,
   currentLocale,
   onLocaleChange,
-  isDark,
-  onToggleTheme,
+  onThemeChange,
   onSetupSuccess,
 }) => {
   const [password, setPassword] = useState('');
@@ -31,7 +31,7 @@ export const SetupView: React.FC<SetupViewProps> = ({
     e.preventDefault();
     setError(null);
 
-    if (password.length < 8) {
+    if (password.length < MIN_PASSWORD_LENGTH) {
       setError(t.passwordTooShort);
       return;
     }
@@ -50,8 +50,7 @@ export const SetupView: React.FC<SetupViewProps> = ({
       });
 
       if (!res.ok) {
-        const data = await res.json().catch(() => ({}));
-        setError(data.error ?? t.setupFailed);
+        setError(t.setupFailed);
         setLoading(false);
         return;
       }
@@ -68,55 +67,29 @@ export const SetupView: React.FC<SetupViewProps> = ({
       title={t.setupTitle}
       subtitle={t.setupSubtitle}
       error={error}
-      isDark={isDark}
       locale={currentLocale}
       t={t}
       onLocaleChange={onLocaleChange}
-      onToggleTheme={onToggleTheme}
+      onThemeChange={onThemeChange}
       submitLabel={t.setupButton}
       loading={loading}
       onSubmit={handleSubmit}
-    >
-      <div>
-        <label htmlFor="new-password" className="field-label">
-          {t.masterPasswordLabel}
-        </label>
-        <div className="relative">
-          <input
-            id="new-password"
-            name="new-password"
-            type="password"
-            required
-            autoFocus
-            autoComplete="new-password"
-            value={password}
-            onChange={(e) => setPassword(e.target.value)}
-            placeholder={t.masterPasswordPlaceholder}
-            className="field pr-9"
-          />
-          <KeyRound
-            className="pointer-events-none absolute right-3 top-1/2 size-3.5 -translate-y-1/2 text-ink-3"
-            aria-hidden="true"
-          />
-        </div>
-      </div>
-
-      <div>
-        <label htmlFor="confirm-password" className="field-label">
-          {t.confirmPasswordLabel}
-        </label>
-        <input
-          id="confirm-password"
-          name="confirm-password"
-          type="password"
-          required
-          autoComplete="new-password"
-          value={confirmPassword}
-          onChange={(e) => setConfirmPassword(e.target.value)}
-          placeholder={t.masterPasswordPlaceholder}
-          className="field"
-        />
-      </div>
+    >      <PasswordField
+        label={t.masterPasswordLabel}
+        value={password}
+        onChange={setPassword}
+        autoComplete="new-password"
+        placeholder={t.masterPasswordPlaceholder}
+        autoFocus
+        t={t}
+      />
+      <PasswordField
+        label={t.confirmPasswordLabel}
+        value={confirmPassword}
+        onChange={setConfirmPassword}
+        autoComplete="new-password"
+        t={t}
+      />
     </AuthShell>
   );
 };
