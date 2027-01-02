@@ -3,6 +3,7 @@ import {
   createStoredValue,
   localeCodec,
   themeCodec,
+  THEMES,
 } from '../src/lib/useStoredValue';
 
 function memoryStorage() {
@@ -28,32 +29,15 @@ let seq = 0;
 const uniqueKey = () => `test_key_${(seq += 1)}`;
 
 describe('themeCodec', () => {
-  it('round-trips light through storage', () => {
-    expect(themeCodec.decode(themeCodec.encode(false))).toBe(false);
+  // Regression: the store used to write a value its own reader could not
+  // parse, so the toggle never changed anything.
+  it.each(THEMES)('round-trips %s through storage', (theme) => {
+    expect(themeCodec.decode(themeCodec.encode(theme))).toBe(theme);
   });
 
-  it('round-trips dark through storage', () => {
-    expect(themeCodec.decode(themeCodec.encode(true))).toBe(true);
-  });
-
-  it('defaults to dark when never set', () => {
-    expect(themeCodec.decode(null)).toBe(true);
-  });
-
-  // Regression: the store used to write String(false) === "false" while the
-  // reader only understood "light", so the toggle never changed anything.
-  it('never writes a value its own reader cannot parse', () => {
-    for (const value of [true, false]) {
-      const raw = themeCodec.encode(value);
-      expect(['dark', 'light']).toContain(raw);
-      expect(themeCodec.decode(raw)).toBe(value);
-    }
-  });
-
-  it('rejects a stale "true"/"false" payload instead of silently reading dark', () => {
-    // A leftover from the old encoder must not be mistaken for a valid value.
-    expect(themeCodec.decode('true')).toBe(false);
-    expect(themeCodec.decode('false')).toBe(false);
+  it('defaults to dark when never set or unknown', () => {
+    expect(themeCodec.decode(null)).toBe('dark');
+    expect(themeCodec.decode('false')).toBe('dark');
   });
 });
 
@@ -82,15 +66,15 @@ describe('createStoredValue', () => {
 
   it('reads back exactly what set() wrote', () => {
     const store = createStoredValue(uniqueKey(), themeCodec);
-    store.set(false);
-    expect(store.getSnapshot()).toBe(false);
-    store.set(true);
-    expect(store.getSnapshot()).toBe(true);
+    store.set('light');
+    expect(store.getSnapshot()).toBe('light');
+    store.set('dark');
+    expect(store.getSnapshot()).toBe('dark');
   });
 
   it('exposes the server default before storage is read', () => {
     const store = createStoredValue(uniqueKey(), themeCodec);
-    expect(store.getServerSnapshot()).toBe(true);
+    expect(store.getServerSnapshot()).toBe('dark');
   });
 
   it('notifies subscribers when set() is called', () => {
@@ -99,10 +83,10 @@ describe('createStoredValue', () => {
     const unsubscribe = store.subscribe(() => {
       calls += 1;
     });
-    store.set(false);
+    store.set('light');
     expect(calls).toBe(1);
     unsubscribe();
-    store.set(true);
+    store.set('dark');
     expect(calls).toBe(1);
   });
 });

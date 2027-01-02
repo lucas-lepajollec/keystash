@@ -11,10 +11,10 @@ interface LocaleSelectProps {
 
 export const LocaleSelect: React.FC<LocaleSelectProps> = ({ locale, onChange, t }) => {
   return (
-    <label className="btn-icon relative" title={t.language}>
+    <label className="btn btn-icon relative" title={t.language}>
       <span
         aria-hidden="true"
-        className="pointer-events-none font-mono text-[11px] font-medium tracking-wide text-ink-2"
+        className="pointer-events-none text-[13px]"
       >
         {locale.toUpperCase()}
       </span>

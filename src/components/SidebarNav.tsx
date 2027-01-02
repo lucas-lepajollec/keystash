@@ -17,13 +17,12 @@ interface SidebarNavProps {
   t: Translations;
 }
 
-export const SidebarNav: React.FC<SidebarNavProps> = ({
-  entries,
-  active,
-  onSelect,
-  t,
-}) => (
-  <nav aria-label={t.sidebarLabel} className="flex flex-col gap-0.5">
+/** Vertical rail on wide screens, horizontal scroller below. */
+export const SidebarNav: React.FC<SidebarNavProps> = ({ entries, active, onSelect, t }) => (
+  <nav
+    aria-label={t.categoriesLabel}
+    className="no-scrollbar -mx-4 flex gap-1 overflow-x-auto px-4 py-0.5 sm:-mx-6 sm:px-6 lg:mx-0 lg:flex-col lg:gap-0.5 lg:overflow-visible lg:p-0"
+  >
     {entries.map((entry) => {
       const selected = active === entry.name;
       const Icon = entry.name === null ? Layers : FolderClosed;
@@ -33,18 +32,16 @@ export const SidebarNav: React.FC<SidebarNavProps> = ({
           type="button"
           onClick={() => onSelect(entry.name)}
           aria-current={selected ? 'true' : undefined}
-          className={`flex items-center gap-2 rounded px-2 py-1.5 text-left text-[13px] transition-colors ${
-            selected
-              ? 'bg-accent-soft font-medium text-accent-ink'
-              : 'text-ink-2 hover:bg-sunken hover:text-ink'
+          className={`flex h-9 shrink-0 cursor-pointer items-center gap-2.5 rounded-lg px-3 text-left text-sm transition-colors ${
+            selected ? 'bg-accent font-medium text-white' : 'text-ink-2 hover:bg-sunken hover:text-ink'
           }`}
         >
           <Icon
-            className={`size-3.5 shrink-0 ${selected ? 'opacity-100' : 'opacity-50'}`}
+            className={`hidden size-4 shrink-0 lg:block ${selected ? '' : 'text-ink-3'}`}
             aria-hidden="true"
           />
           <span className="min-w-0 flex-1 truncate">{entry.name ?? t.allCategories}</span>
-          <span className="shrink-0 font-mono text-[10px] tabular-nums tracking-wide text-ink-3">
+          <span className={`shrink-0 text-[13px] tabular-nums ${selected ? '' : 'text-ink-3'}`}>
             {entry.count}
           </span>
         </button>

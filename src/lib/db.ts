@@ -1,4 +1,5 @@
 import Database from 'better-sqlite3';
+import fs from 'node:fs';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { getDataDir } from './crypto';
@@ -30,14 +31,35 @@ export function getDb(): Database.Database {
   // Enable WAL mode for high performance concurrent reads and writes
   dbInstance.pragma('journal_mode = WAL');
   dbInstance.pragma('foreign_keys = ON');
+  // Overwrite deleted rows instead of leaving old ciphertext in free pages.
+  dbInstance.pragma('secure_delete = ON');
 
   initSchema(dbInstance);
+  flushWal(dbInstance);
+
+  // Only the service account may read the vault, like `master.key`.
+  for (const suffix of ['', '-wal', '-shm']) {
+    try {
+      fs.chmodSync(dbPath + suffix, 0o600);
+    } catch {
+      // Missing side file, or a filesystem without POSIX permissions
+    }
+  }
 
   return dbInstance;
 }
 
 export function setDbForTesting(db: Database.Database | null): void {
   dbInstance = db;
+}
+
+/**
+ * Moves pending writes into `keystash.db` itself. Without this a small vault
+ * can live in the `-wal` side file for months, and copying only the database
+ * would produce an empty backup.
+ */
+function flushWal(db: Database.Database): void {
+  db.pragma('wal_checkpoint(TRUNCATE)');
 }
 
 export function initSchema(db: Database.Database): void {
@@ -63,12 +85,20 @@ export function initSchema(db: Database.Database): void {
     CREATE TABLE IF NOT EXISTS sessions (
       token_hash TEXT PRIMARY KEY,
       expires_at INTEGER NOT NULL,
-      created_at INTEGER NOT NULL
+      created_at INTEGER NOT NULL,
+      last_seen_at INTEGER NOT NULL DEFAULT 0
     );
 
     CREATE INDEX IF NOT EXISTS idx_secrets_category ON secrets(category);
     CREATE INDEX IF NOT EXISTS idx_secrets_name ON secrets(name);
   `);
+
+  // Vaults created by 0.1.0 have no activity column.
+  const columns = db.pragma('table_info(sessions)') as Array<{ name: string }>;
+  if (!columns.some((column) => column.name === 'last_seen_at')) {
+    db.exec('ALTER TABLE sessions ADD COLUMN last_seen_at INTEGER NOT NULL DEFAULT 0');
+    db.exec('UPDATE sessions SET last_seen_at = created_at');
+  }
 }
 
 // Config helpers
@@ -97,46 +127,78 @@ export function isSetupComplete(): boolean {
 export function saveSession(tokenHash: string, ttlSeconds: number): void {
   const db = getDb();
   const now = Date.now();
-  const expiresAt = now + ttlSeconds * 1000;
 
-  // Clean expired sessions
   db.prepare('DELETE FROM sessions WHERE expires_at <= ?').run(now);
-
-  const stmt = db.prepare(`
-    INSERT INTO sessions (token_hash, expires_at, created_at)
-    VALUES (?, ?, ?)
-  `);
-  stmt.run(tokenHash, expiresAt, now);
+  db.prepare(`
+    INSERT INTO sessions (token_hash, expires_at, created_at, last_seen_at)
+    VALUES (?, ?, ?, ?)
+  `).run(tokenHash, now + ttlSeconds * 1000, now, now);
 }
 
-export function isSessionValid(tokenHash: string): boolean {
+/**
+ * Checks a session and records the activity. `idleMs` is the auto-lock delay;
+ * 0 disables it. An idle session is deleted, so it cannot be revived later.
+ */
+export function touchSession(tokenHash: string, idleMs = 0): boolean {
   const db = getDb();
   const now = Date.now();
-  const stmt = db.prepare('SELECT expires_at FROM sessions WHERE token_hash = ? AND expires_at > ?');
-  const row = stmt.get(tokenHash, now);
-  return Boolean(row);
+  const row = db
+    .prepare('SELECT expires_at, last_seen_at FROM sessions WHERE token_hash = ?')
+    .get(tokenHash) as { expires_at: number; last_seen_at: number } | undefined;
+  if (!row) return false;
+
+  if (row.expires_at <= now || (idleMs > 0 && row.last_seen_at + idleMs <= now)) {
+    deleteSession(tokenHash);
+    return false;
+  }
+
+  db.prepare('UPDATE sessions SET last_seen_at = ? WHERE token_hash = ?').run(now, tokenHash);
+  return true;
 }
 
 export function deleteSession(tokenHash: string): void {
-  const db = getDb();
-  db.prepare('DELETE FROM sessions WHERE token_hash = ?').run(tokenHash);
+  getDb().prepare('DELETE FROM sessions WHERE token_hash = ?').run(tokenHash);
+}
+
+export function countOtherSessions(tokenHash: string): number {
+  const row = getDb()
+    .prepare('SELECT COUNT(*) AS n FROM sessions WHERE token_hash <> ? AND expires_at > ?')
+    .get(tokenHash, Date.now()) as { n: number };
+  return row.n;
+}
+
+export function deleteOtherSessions(tokenHash: string): number {
+  return getDb().prepare('DELETE FROM sessions WHERE token_hash <> ?').run(tokenHash).changes;
+}
+
+/** Shortens sessions that are already open when the maximum duration is lowered. */
+export function capSessions(ttlSeconds: number): void {
+  getDb()
+    .prepare('UPDATE sessions SET expires_at = MIN(expires_at, created_at + ?)')
+    .run(ttlSeconds * 1000);
+}
+
+/** Replaces the password and every session in one step. */
+export function replacePassword(passwordHash: string, sessionHash: string, ttlSeconds: number): void {
+  getDb().transaction(() => {
+    setConfig('master_password_hash', passwordHash);
+    getDb().prepare('DELETE FROM sessions').run();
+    saveSession(sessionHash, ttlSeconds);
+  })();
+  flushWal(getDb());
 }
 
 // Secret helpers
+type SecretRecord = Omit<SecretItem, 'tags'> & { tags: string };
+
+export function countSecrets(): number {
+  return (getDb().prepare('SELECT COUNT(*) AS n FROM secrets').get() as { n: number }).n;
+}
+
 export function getAllSecrets(): SecretItem[] {
   const db = getDb();
   const stmt = db.prepare('SELECT * FROM secrets ORDER BY updated_at DESC');
-  const rows = stmt.all() as Array<{
-    id: string;
-    name: string;
-    category: string;
-    tags: string;
-    notes: string;
-    encrypted_value: string;
-    masked_preview: string;
-    created_at: number;
-    updated_at: number;
-  }>;
+  const rows = stmt.all() as SecretRecord[];
 
   return rows.map((r) => ({
     ...r,
@@ -147,17 +209,7 @@ export function getAllSecrets(): SecretItem[] {
 export function getSecretById(id: string): SecretItem | null {
   const db = getDb();
   const stmt = db.prepare('SELECT * FROM secrets WHERE id = ?');
-  const row = stmt.get(id) as {
-    id: string;
-    name: string;
-    category: string;
-    tags: string;
-    notes: string;
-    encrypted_value: string;
-    masked_preview: string;
-    created_at: number;
-    updated_at: number;
-  } | undefined;
+  const row = stmt.get(id) as SecretRecord | undefined;
 
   if (!row) return null;
 
@@ -195,6 +247,7 @@ export function createSecret(data: {
     now,
     now
   );
+  flushWal(db);
 
   return {
     id,
@@ -252,6 +305,7 @@ export function updateSecret(
     now,
     id
   );
+  flushWal(db);
 
   return updated;
 }
@@ -260,12 +314,6 @@ export function deleteSecret(id: string): boolean {
   const db = getDb();
   const stmt = db.prepare('DELETE FROM secrets WHERE id = ?');
   const res = stmt.run(id);
+  flushWal(db);
   return res.changes > 0;
-}
-
-export function getCategories(): string[] {
-  const db = getDb();
-  const stmt = db.prepare('SELECT DISTINCT category FROM secrets ORDER BY category ASC');
-  const rows = stmt.all() as Array<{ category: string }>;
-  return rows.map((r) => r.category);
 }

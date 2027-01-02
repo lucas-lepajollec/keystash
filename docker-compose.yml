@@ -5,6 +5,8 @@ services:
       - "2509:2509"
     volumes:
       - ./data:/app/data
+    cap_drop:
+      - ALL
     security_opt:
       - no-new-privileges:true
     restart: unless-stopped

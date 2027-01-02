@@ -4,6 +4,7 @@ import {
   encryptSecret,
   decryptSecret,
   generateMaskedPreview,
+  getMasterKey,
   setMasterKeyForTesting,
 } from '@/lib/crypto';
 
@@ -53,5 +54,19 @@ describe('Crypto Module', () => {
     expect(generateMaskedPreview('ghp_1234567890abcdefghij')).toBe('ghp_••••••••ghij');
     expect(generateMaskedPreview('short')).toBe('••••••••');
     expect(generateMaskedPreview('my-custom-api-token-12345')).toBe('my-••••••••2345');
+  });
+
+  it('should refuse a malformed master key instead of generating another one', () => {
+    const previous = process.env.KEYSTASH_MASTER_KEY;
+    setMasterKeyForTesting(null);
+    process.env.KEYSTASH_MASTER_KEY = 'too-short';
+    expect(() => getMasterKey()).toThrow(/64 hexadecimal/);
+
+    process.env.KEYSTASH_MASTER_KEY = 'ab'.repeat(32);
+    expect(getMasterKey()).toHaveLength(32);
+
+    if (previous === undefined) delete process.env.KEYSTASH_MASTER_KEY;
+    else process.env.KEYSTASH_MASTER_KEY = previous;
+    setMasterKeyForTesting(null);
   });
 });

@@ -1,16 +1,19 @@
 'use client';
 
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Eye, EyeOff, Lock, Moon, Plus, Search, Sun, X } from 'lucide-react';
+import { Eye, EyeOff, Lock, Plus, Search, Settings, X } from 'lucide-react';
 import { fill, translations, LOCALES, type Locale, type Translations } from '@/lib/i18n';
 import { SecretRow, type SecretData } from './SecretRow';
 import { SecretModal, type SecretDraft } from './SecretModal';
 import { SetupView } from './SetupView';
 import { LoginView } from './LoginView';
 import { KeyStashLogo } from './KeyStashLogo';
-import { LocaleSelect } from './LocaleSelect';
+import { SettingsSheet } from './SettingsSheet';
 import { SidebarNav } from './SidebarNav';
+import { ThemeToggle } from './ThemeToggle';
 import { copyToClipboard } from '@/lib/clipboard';
+import { DEFAULT_SETTINGS, type VaultSettings } from '@/lib/settings';
+import { useIdleLock } from '@/lib/useIdleLock';
 import { createStoredValue, useStoredValue, themeCodec, localeCodec } from '@/lib/useStoredValue';
 
 const themeStore = createStoredValue('keystash_theme', themeCodec);
@@ -24,10 +27,7 @@ interface AuthStatus {
 
 const IDLE: AuthStatus = { loading: true, configured: false, authenticated: false };
 
-const REVEAL_ALL_TIMEOUT_MS = 15_000;
-
-function formatRelative(timestamp: number, t: Translations, locale: Locale): string {
-  if (!timestamp) return t.never;
+function formatRelative(timestamp: number, locale: Locale): string {
   const seconds = Math.round((Date.now() - timestamp) / 1000);
   const units: Array<[Intl.RelativeTimeFormatUnit, number]> = [
     ['second', 60],
@@ -55,18 +55,21 @@ function formatRelative(timestamp: number, t: Translations, locale: Locale): str
 
 export const VaultApp: React.FC = () => {
   const [locale, setLocale] = useStoredValue(localeStore) as [Locale, (l: Locale) => void];
-  const [isDark, setIsDark] = useStoredValue(themeStore);
+  const [theme, setTheme] = useStoredValue(themeStore);
 
   const [auth, setAuth] = useState<AuthStatus>(IDLE);
   const [secrets, setSecrets] = useState<SecretData[]>([]);
+  const [settings, setSettings] = useState<VaultSettings>(DEFAULT_SETTINGS);
   const [loadingSecrets, setLoadingSecrets] = useState(false);
 
   const [query, setQuery] = useState('');
   const [category, setCategory] = useState<string | null>(null);
   const [sheetOpen, setSheetOpen] = useState(false);
+  const [settingsOpen, setSettingsOpen] = useState(false);
   const [editing, setEditing] = useState<SecretData | null>(null);
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [pendingDelete, setPendingDelete] = useState<SecretData | null>(null);
+  const [deleteFailed, setDeleteFailed] = useState(false);
   const [cursor, setCursor] = useState(-1);
   const [revealAll, setRevealAll] = useState(false);
 
@@ -78,14 +81,33 @@ export const VaultApp: React.FC = () => {
   /* ---------- theme + locale sync ---------- */
 
   useEffect(() => {
-    document.documentElement.classList.toggle('dark', isDark);
-  }, [isDark]);
+    const system = window.matchMedia('(prefers-color-scheme: dark)');
+    const apply = () =>
+      document.documentElement.classList.toggle(
+        'dark',
+        theme === 'system' ? system.matches : theme === 'dark',
+      );
+    apply();
+    system.addEventListener('change', apply);
+    return () => system.removeEventListener('change', apply);
+  }, [theme]);
 
   useEffect(() => {
     document.documentElement.lang = locale;
   }, [locale]);
 
   /* ---------- data ---------- */
+
+  /** Forgets every decrypted value and shows the lock screen. */
+  const closeVault = useCallback(() => {
+    setSecrets([]);
+    setSheetOpen(false);
+    setSettingsOpen(false);
+    setEditing(null);
+    setPendingDelete(null);
+    setRevealAll(false);
+    setAuth((prev) => ({ ...prev, authenticated: false }));
+  }, []);
 
   const loadVault = useCallback(async () => {
     setLoadingSecrets(true);
@@ -111,6 +133,7 @@ export const VaultApp: React.FC = () => {
         authenticated,
       });
       if (authenticated) {
+        setSettings(data.settings);
         await loadVault();
       } else {
         setSecrets([]);
@@ -168,11 +191,10 @@ export const VaultApp: React.FC = () => {
   // The vault-wide reveal is time-boxed exactly like a single-row reveal.
   useEffect(() => {
     if (!revealAll) return;
-    const timer = setTimeout(() => setRevealAll(false), REVEAL_ALL_TIMEOUT_MS);
+    const timer = setTimeout(() => setRevealAll(false), settings.revealSeconds * 1000);
     return () => clearTimeout(timer);
-  }, [revealAll]);
+  }, [revealAll, settings.revealSeconds]);
 
-  const toggleRevealAll = useCallback(() => setRevealAll((v) => !v), []);
   const clearRevealAll = useCallback(() => setRevealAll(false), []);
 
   // Derived, not synchronised: a filter change can never leave the keyboard
@@ -207,10 +229,11 @@ export const VaultApp: React.FC = () => {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(draft),
       });
-      if (!res.ok) {
-        const data = await res.json().catch(() => ({}));
-        throw new Error(data.error ?? t.saveFailed);
+      if (res.status === 401) {
+        closeVault();
+        return;
       }
+      if (!res.ok) throw new Error(t.saveFailed);
       const { secret } = await res.json();
       setSecrets((prev) =>
         isUpdate
@@ -218,23 +241,36 @@ export const VaultApp: React.FC = () => {
           : [secret, ...prev],
       );
     },
-    [t.saveFailed],
+    [t.saveFailed, closeVault],
   );
 
   const handleDelete = useCallback(async () => {
     if (!pendingDelete) return;
-    const res = await fetch(`/api/secrets/${pendingDelete.id}`, { method: 'DELETE' });
-    if (res.ok) {
+    const res = await fetch(`/api/secrets/${pendingDelete.id}`, { method: 'DELETE' }).catch(
+      () => null,
+    );
+    if (res?.status === 401) {
+      closeVault();
+    } else if (res?.ok || res?.status === 404) {
       setSecrets((prev) => prev.filter((s) => s.id !== pendingDelete.id));
+      setPendingDelete(null);
+    } else {
+      setDeleteFailed(true);
     }
-    setPendingDelete(null);
-  }, [pendingDelete]);
+  }, [pendingDelete, closeVault]);
 
   const handleLock = useCallback(async () => {
     await fetch('/api/auth/logout', { method: 'POST' }).catch(() => undefined);
-    setSecrets([]);
-    setAuth((prev) => ({ ...prev, authenticated: false }));
-  }, []);
+    closeVault();
+  }, [closeVault]);
+
+  const ping = useCallback(async () => {
+    const res = await fetch('/api/auth/status', { cache: 'no-store' }).catch(() => null);
+    const data = res?.ok ? await res.json() : null;
+    if (data && !data.authenticated) closeVault();
+  }, [closeVault]);
+
+  useIdleLock(auth.authenticated ? settings.autoLockMinutes : 0, ping, handleLock);
 
   const openNew = useCallback(() => {
     setEditing(null);
@@ -244,9 +280,15 @@ export const VaultApp: React.FC = () => {
   /* ---------- keyboard ---------- */
 
   useEffect(() => {
-    if (!auth.authenticated) return;
+    // Panels handle their own keys; the list behind them must not react.
+    if (!auth.authenticated || sheetOpen || settingsOpen) return;
 
     function onKeyDown(e: KeyboardEvent) {
+      if (pendingDelete) {
+        if (e.key === 'Escape') setPendingDelete(null);
+        return;
+      }
+
       const el = document.activeElement;
       const typing =
         el instanceof HTMLInputElement ||
@@ -261,19 +303,17 @@ export const VaultApp: React.FC = () => {
       }
 
       if (e.key === 'Escape') {
-        if (pendingDelete) {
-          setPendingDelete(null);
-        } else if (sheetOpen) {
-          setSheetOpen(false);
-        } else if (typing) {
-          (el as HTMLElement).blur();
-        }
+        if (typing) el.blur();
         return;
       }
 
-      if (typing) return;
+      // Leave Ctrl+C, Cmd+N and a focused button's own Enter alone.
+      if (e.ctrlKey || e.metaKey || e.altKey) return;
+      if (typing && el !== searchRef.current) return;
+      if (typing && !['ArrowDown', 'ArrowUp', 'Enter'].includes(e.key)) return;
+      if (e.key === 'Enter' && el instanceof HTMLButtonElement) return;
 
-      if (e.key.toLowerCase() === 'n' && !sheetOpen) {
+      if (e.key.toLowerCase() === 'n') {
         e.preventDefault();
         openNew();
         return;
@@ -301,6 +341,7 @@ export const VaultApp: React.FC = () => {
     visible,
     activeCursor,
     sheetOpen,
+    settingsOpen,
     pendingDelete,
     handleCopy,
     openNew,
@@ -316,9 +357,6 @@ export const VaultApp: React.FC = () => {
     return (
       <div className="flex min-h-dvh flex-col items-center justify-center gap-3">
         <span className="spinner" aria-hidden="true" />
-        <span className="font-mono text-[11px] tracking-widest text-ink-3">
-          {t.appName.toUpperCase()}
-        </span>
       </div>
     );
   }
@@ -329,8 +367,7 @@ export const VaultApp: React.FC = () => {
         t={t}
         currentLocale={locale}
         onLocaleChange={setLocale}
-        isDark={isDark}
-        onToggleTheme={() => setIsDark(!isDark)}
+        onThemeChange={setTheme}
         onSetupSuccess={syncAuth}
       />
     );
@@ -342,8 +379,7 @@ export const VaultApp: React.FC = () => {
         t={t}
         currentLocale={locale}
         onLocaleChange={setLocale}
-        isDark={isDark}
-        onToggleTheme={() => setIsDark(!isDark)}
+        onThemeChange={setTheme}
         onLoginSuccess={syncAuth}
       />
     );
@@ -353,246 +389,209 @@ export const VaultApp: React.FC = () => {
 
   return (
     <div className="min-h-dvh">
-      <div className="mx-auto flex w-full max-w-6xl gap-6 px-4 py-6 sm:px-6 lg:px-8">
-        {/* Navigation rail — browse without searching */}
-        <aside className="hidden w-52 shrink-0 lg:block">
-          <div className="sticky top-8 flex flex-col gap-6">
-            <SidebarNav
-              entries={[{ name: null, count: secrets.length }, ...categories]}
-              active={category}
-              onSelect={setCategory}
-              t={t}
-            />
-
-            <div className="rounded-md bg-surface p-3 ring-hair">
-              <h2 className="stamp mb-2.5">
-                {t.overviewTitle}
-              </h2>
-              <dl className="space-y-1.5">
-                <div className="flex items-baseline justify-between gap-2">
-                  <dt className="text-[11px] text-ink-2">{t.statSecrets}</dt>
-                  <dd className="font-mono text-[11px] tabular-nums text-ink">
-                    {secrets.length}
-                  </dd>
-                </div>
-                <div className="flex items-baseline justify-between gap-2">
-                  <dt className="text-[11px] text-ink-2">{t.statCategories}</dt>
-                  <dd className="font-mono text-[11px] tabular-nums text-ink">
-                    {categories.length}
-                  </dd>
-                </div>
-                <div className="flex items-baseline justify-between gap-2">
-                  <dt className="text-[11px] text-ink-2">{t.statLastUpdate}</dt>
-                  <dd className="truncate font-mono text-[11px] text-ink">
-                    {formatRelative(lastUpdated, t, locale)}
-                  </dd>
-                </div>
-              </dl>
-            </div>
-          </div>
-        </aside>
-
-        <div className="min-w-0 flex-1">
-        <header className="flex items-center justify-between gap-3">
+      <div className="mx-auto w-full max-w-6xl px-4 pb-16 pt-5 sm:px-6 lg:px-8">
+        <header className="flex h-9 items-center justify-between gap-3">
           <div className="flex min-w-0 items-center gap-2.5">
-            <KeyStashLogo className="size-[18px] shrink-0" />
-            <h1 className="truncate text-[15px] font-semibold tracking-tight text-ink">
-              {t.appName}
-            </h1>
-            <span className="stamp hidden shrink-0 sm:inline">
-              {secrets.length} {t.totalSecrets}
-            </span>
+            <KeyStashLogo className="size-6 shrink-0" />
+            <h1 className="truncate text-base font-semibold tracking-tight text-ink">{t.appName}</h1>
           </div>
 
           <div className="flex shrink-0 items-center gap-1">
-            <LocaleSelect locale={locale} onChange={setLocale} t={t} />
+            <ThemeToggle onChange={setTheme} t={t} />
             <button
               type="button"
-              onClick={() => setIsDark(!isDark)}
-              className="btn-icon"
-              title={t.themeToggle}
-              aria-label={t.themeToggle}
+              onClick={() => setSettingsOpen(true)}
+              className="btn btn-icon"
+              title={t.settings}
+              aria-label={t.settings}
             >
-              {isDark ? (
-                <Sun className="size-3.5" aria-hidden="true" />
-              ) : (
-                <Moon className="size-3.5" aria-hidden="true" />
-              )}
+              <Settings className="size-4" aria-hidden="true" />
             </button>
             <button
               type="button"
-              onClick={handleLock}
-              className="btn-icon"
+              onClick={() => void handleLock()}
+              className="btn btn-icon"
               title={t.lockVault}
               aria-label={t.lockVault}
             >
-              <Lock className="size-3.5" aria-hidden="true" />
+              <Lock className="size-4" aria-hidden="true" />
             </button>
-            <button type="button" onClick={openNew} className="btn-primary ml-1 px-2.5 sm:px-3">
-              <Plus className="size-3.5" aria-hidden="true" />
+            <button
+              type="button"
+              onClick={openNew}
+              className="btn btn-primary ml-2 max-sm:w-9 max-sm:!p-0"
+              aria-label={t.newSecret}
+            >
+              <Plus className="size-4" aria-hidden="true" />
               <span className="hidden sm:inline">{t.newSecret}</span>
-              <span className="sr-only sm:hidden">{t.newSecret}</span>
             </button>
           </div>
         </header>
 
-        {/* Search + vault-wide reveal */}
-        <div className="mt-5 flex items-center gap-2">          <div className="relative min-w-0 flex-1">
-            <Search
-              className="pointer-events-none absolute left-2.5 top-1/2 size-3.5 -translate-y-1/2 text-ink-3"
-              aria-hidden="true"
-            />
-            <input
-              ref={searchRef}
-              type="search"
-              role="searchbox"
-              value={query}
-              onChange={(e) => setQuery(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === 'Escape' && query) {
-                  e.stopPropagation();
-                  setQuery('');
-                }
-              }}
-              aria-label={t.searchLabel}
-              placeholder={t.searchPlaceholder}
-              className="field h-[30px] pl-8 pr-20 [&::-webkit-search-cancel-button]:hidden"
-            />
-            <div className="pointer-events-none absolute right-2.5 top-1/2 flex -translate-y-1/2 items-center gap-1">
-              {query ? (
-                <button
-                  type="button"
-                  onClick={() => {
-                    setQuery('');
-                    searchRef.current?.focus();
-                  }}
-                  className="btn-icon pointer-events-auto size-6"
-                  aria-label={t.clearSearch}
-                >
-                  <X className="size-3" aria-hidden="true" />
-                </button>
-              ) : (
-                <>
-                  <kbd className="kbd">/</kbd>
-                  <kbd className="kbd hidden sm:inline-flex">⌘K</kbd>
-                </>
+        <div className="mt-6 flex flex-col gap-4 lg:flex-row lg:gap-8">
+          {/* Browse without searching: a rail on wide screens, a scroller below */}
+          <aside className="order-2 lg:order-1 lg:w-52 lg:shrink-0">
+            <div className="lg:sticky lg:top-5">
+              <SidebarNav
+                entries={[{ name: null, count: secrets.length }, ...categories]}
+                active={category}
+                onSelect={setCategory}
+                t={t}
+              />
+              {!vaultIsEmpty && (
+                <p className="mt-5 hidden px-3 text-[13px] text-ink-3 lg:block">
+                  {fill(t.lastUpdate, { when: formatRelative(lastUpdated, locale) })}
+                </p>
               )}
             </div>
-          </div>
+          </aside>
 
-          {secrets.length > 0 && (
-            <button
-              type="button"
-              onClick={toggleRevealAll}
-              aria-pressed={revealAll}
-              className={`btn h-[30px] shrink-0 px-2.5 text-[12px] ${
-                revealAll
-                  ? 'bg-accent-soft text-accent-ink'
-                  : 'text-ink-2 ring-hair hover:bg-sunken hover:text-ink'
-              }`}
-              title={revealAll ? t.hideAll : t.revealAll}
-            >
-              {revealAll ? (
-                <EyeOff className="size-3.5" aria-hidden="true" />
-              ) : (
-                <Eye className="size-3.5" aria-hidden="true" />
-              )}
-              <span className="hidden md:inline">{revealAll ? t.hideAll : t.revealAll}</span>
-            </button>
-          )}
-        </div>
-
-        {/* Categories: rail on desktop, scroller below it */}
-        {categories.length > 0 && (
-          <nav
-            aria-label={t.categoriesLabel}
-            className="no-scrollbar -mx-4 mt-3 flex items-center gap-1 overflow-x-auto px-4 lg:hidden"
-          >
-            {[{ name: null, count: secrets.length }, ...categories].map((item) => {
-              const active = category === item.name;
-              return (
-                <button
-                  key={item.name ?? '__all'}
-                  type="button"
-                  onClick={() => setCategory(active ? null : item.name)}
-                  aria-pressed={active}
-                  className={`flex shrink-0 items-center gap-1.5 rounded px-2 py-1 text-[12px] transition-colors ${
-                    active
-                      ? 'bg-accent-soft font-medium text-accent-ink'
-                      : 'text-ink-2 hover:bg-sunken hover:text-ink'
-                  }`}
-                >
-                  {item.name ?? t.allCategories}
-                  <span className="font-mono text-[10px] opacity-60">{item.count}</span>
-                </button>
-              );
-            })}
-          </nav>
-        )}
-
-        {/* Results */}
-        <main className="mt-4">
-          <p aria-live="polite" className="sr-only">
-            {fill(t.resultsCount, { count: visible.length })}
-          </p>
-
-          {loadingSecrets ? (
-            <div className="flex justify-center py-20">
-              <span className="spinner" aria-hidden="true" />
-            </div>
-          ) : vaultIsEmpty ? (
-            <EmptyState
-              title={t.emptyTitle}
-              subtitle={t.emptySubtitle}
-              actionLabel={t.addSecret}
-              onAction={openNew}
-            />
-          ) : visible.length === 0 ? (
-            <EmptyState
-              title={t.noResultsTitle}
-              subtitle={t.noResultsSubtitle}
-              actionLabel={t.clearSearch}
-              onAction={resetFilters}
-            />
-          ) : (
-            <ul className="divide-y divide-line overflow-hidden rounded-md bg-surface ring-hair">
-              {visible.map((secret, index) => (
-                <SecretRow
-                  key={secret.id}
-                  secret={secret}
-                  t={t}
-                  isSelected={activeCursor === index}
-                  onCopy={(s) => void handleCopy(s)}
-                  isCopied={copiedId === secret.id}
-                  onEdit={(s) => {
-                    setEditing(s);
-                    setSheetOpen(true);
-                  }}
-                  onDelete={(target) => setPendingDelete(target)}
-                  revealAll={revealAll}
-                  onRevealIndividually={clearRevealAll}
-                  expanded={revealAll}
+          <div className="contents min-w-0 flex-1 lg:order-2 lg:block">
+            {/* Search + vault-wide reveal */}
+            <div className="order-1 flex items-center gap-2">
+              <div className="relative min-w-0 flex-1">
+                <Search
+                  className="pointer-events-none absolute left-3 top-1/2 size-4 -translate-y-1/2 text-ink-3"
+                  aria-hidden="true"
                 />
-              ))}
-            </ul>
-          )}
-        </main>
+                <input
+                  ref={searchRef}
+                  type="search"
+                  value={query}
+                  onChange={(e) => {
+                    setQuery(e.target.value);
+                    setCursor(-1);
+                  }}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Escape' && query) {
+                      e.stopPropagation();
+                      setQuery('');
+                    }
+                  }}
+                  aria-label={t.searchLabel}
+                  placeholder={t.searchPlaceholder}
+                  className="field pl-9 pr-10 [&::-webkit-search-cancel-button]:hidden"
+                />
+                {query ? (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setQuery('');
+                      searchRef.current?.focus();
+                    }}
+                    className="btn btn-sm btn-icon absolute right-0.5 top-1/2 -translate-y-1/2"
+                    aria-label={t.clearSearch}
+                  >
+                    <X className="size-4" aria-hidden="true" />
+                  </button>
+                ) : (
+                  <kbd className="kbd pointer-events-none absolute right-2 top-1/2 -translate-y-1/2 max-sm:hidden">
+                    /
+                  </kbd>
+                )}
+              </div>
+
+              {!vaultIsEmpty && (
+                <button
+                  type="button"
+                  onClick={() => setRevealAll((v) => !v)}
+                  aria-pressed={revealAll}
+                  aria-label={revealAll ? t.hideAll : t.revealAll}
+                  className="btn btn-outline max-md:w-9 max-md:!p-0"
+                >
+                  {revealAll ? (
+                    <EyeOff className="size-4" aria-hidden="true" />
+                  ) : (
+                    <Eye className="size-4" aria-hidden="true" />
+                  )}
+                  <span className="hidden md:inline">{revealAll ? t.hideAll : t.revealAll}</span>
+                </button>
+              )}
+            </div>
+
+            {/* Results */}
+            <main className="order-3 min-w-0 lg:mt-4">
+              <p aria-live="polite" className="sr-only">
+                {fill(t.resultsCount, { count: visible.length })}
+              </p>
+
+              {loadingSecrets ? (
+                <div className="flex justify-center py-20">
+                  <span className="spinner" aria-hidden="true" />
+                </div>
+              ) : vaultIsEmpty ? (
+                <EmptyState
+                  title={t.emptyTitle}
+                  subtitle={t.emptySubtitle}
+                  actionLabel={t.addSecret}
+                  onAction={openNew}
+                />
+              ) : visible.length === 0 ? (
+                <EmptyState
+                  title={t.noResultsTitle}
+                  subtitle={t.noResultsSubtitle}
+                  actionLabel={t.clearSearch}
+                  onAction={resetFilters}
+                />
+              ) : (
+                <ul className="ring-hair divide-y divide-line rounded-xl bg-surface">
+                  {visible.map((secret, index) => (
+                    <SecretRow
+                      key={secret.id}
+                      secret={secret}
+                      t={t}
+                      isSelected={activeCursor === index}
+                      onCopy={(s) => void handleCopy(s)}
+                      isCopied={copiedId === secret.id}
+                      onEdit={(s) => {
+                        setEditing(s);
+                        setSheetOpen(true);
+                      }}
+                      onDelete={(target) => {
+                        setDeleteFailed(false);
+                        setPendingDelete(target);
+                      }}
+                      revealSeconds={settings.revealSeconds}
+                      revealAll={revealAll}
+                      onHideAll={clearRevealAll}
+                    />
+                  ))}
+                </ul>
+              )}
+            </main>
+          </div>
         </div>
       </div>
 
-      <SecretModal
-        isOpen={sheetOpen}
-        onClose={() => setSheetOpen(false)}
-        onSave={handleSave}
-        editingSecret={editing}
-        t={t}
-        existingCategories={categories.map((c) => c.name)}
-      />
+      {sheetOpen && (
+        <SecretModal
+          key={editing?.id ?? 'new'}
+          onClose={() => setSheetOpen(false)}
+          onSave={handleSave}
+          editingSecret={editing}
+          t={t}
+          existingCategories={categories.map((c) => c.name)}
+        />
+      )}
+
+      {settingsOpen && (
+        <SettingsSheet
+          t={t}
+          locale={locale}
+          onLocaleChange={setLocale}
+          theme={theme}
+          onThemeChange={setTheme}
+          settings={settings}
+          onSettingsChange={setSettings}
+          onSessionLost={closeVault}
+          onClose={() => setSettingsOpen(false)}
+        />
+      )}
 
       {pendingDelete && (
         <div className="fixed inset-0 z-50 flex items-center justify-center p-4">
           <div
-            className="anim-fade-in absolute inset-0 bg-[var(--bg-overlay)]"
+            className="anim-fade-in absolute inset-0 bg-overlay"
             onClick={() => setPendingDelete(null)}
             aria-hidden="true"
           />
@@ -601,22 +600,25 @@ export const VaultApp: React.FC = () => {
             aria-modal="true"
             aria-labelledby="confirm-delete-title"
             aria-describedby="confirm-delete-body"
-            className="anim-fade-in relative w-full max-w-sm rounded-md bg-surface p-5 ring-hair-strong"
+            className="anim-fade-in relative w-full ring-hair-strong max-w-sm rounded-xl bg-surface p-6"
           >
-            <h2 id="confirm-delete-title" className="text-[13px] font-medium text-ink">
+            <h2 id="confirm-delete-title" className="text-base font-semibold tracking-tight text-ink">
               {t.confirmDeleteTitle}
             </h2>
-            <p id="confirm-delete-body" className="mt-2 text-xs leading-relaxed text-ink-2">
+            <p id="confirm-delete-body" className="mt-2 text-sm leading-relaxed text-ink-2">
               {t.confirmDeleteMessage}
             </p>
-            <p className="mt-3 truncate font-mono text-[11px] text-ink-3">
-              {pendingDelete.name}
-            </p>
+            <p className="mt-3 truncate text-sm font-medium text-ink">{pendingDelete.name}</p>
+            {deleteFailed && (
+              <p role="alert" className="alert mt-3">
+                {t.deleteFailed}
+              </p>
+            )}
             <div className="mt-5 flex justify-end gap-2">
               <button
                 type="button"
                 onClick={() => setPendingDelete(null)}
-                className="btn-ghost"
+                className="btn btn-outline"
               >
                 {t.cancel}
               </button>
@@ -624,7 +626,7 @@ export const VaultApp: React.FC = () => {
                 ref={confirmRef}
                 type="button"
                 onClick={() => void handleDelete()}
-                className="btn bg-danger px-3 text-[13px] text-white hover:opacity-90"
+                className="btn btn-danger"
               >
                 {t.delete}
               </button>
@@ -644,11 +646,10 @@ interface EmptyStateProps {
 }
 
 const EmptyState: React.FC<EmptyStateProps> = ({ title, subtitle, actionLabel, onAction }) => (
-  <div className="flex flex-col items-center justify-center px-4 py-20 text-center">
-    <KeyStashLogo className="mb-4 size-7 opacity-90" />
-    <h2 className="text-[13px] font-medium tracking-tight text-ink">{title}</h2>
-    <p className="mt-1.5 max-w-xs text-xs leading-relaxed text-ink-2">{subtitle}</p>
-    <button type="button" onClick={onAction} className="btn-primary mt-5">
+  <div className="flex flex-col items-center px-4 py-24 text-center">
+    <h2 className="text-base font-semibold tracking-tight text-ink">{title}</h2>
+    <p className="mt-1.5 max-w-xs text-sm leading-relaxed text-ink-2">{subtitle}</p>
+    <button type="button" onClick={onAction} className="btn btn-primary mt-5">
       {actionLabel}
     </button>
   </div>

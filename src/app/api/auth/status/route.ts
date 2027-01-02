@@ -1,19 +1,14 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { isSetupComplete, isSessionValid } from '@/lib/db';
-import { COOKIE_NAME, hashSessionToken } from '@/lib/auth';
+import { getSession } from '@/lib/auth';
+import { isSetupComplete } from '@/lib/db';
+import { getSettings } from '@/lib/vault';
 
 export async function GET(request: NextRequest) {
   const configured = isSetupComplete();
-  const token = request.cookies.get(COOKIE_NAME)?.value;
-  let authenticated = false;
-
-  if (configured && token) {
-    const tokenHash = hashSessionToken(token);
-    authenticated = isSessionValid(tokenHash);
-  }
-
+  const authenticated = configured && getSession(request) !== null;
   return NextResponse.json({
     configured,
     authenticated,
+    ...(authenticated ? { settings: getSettings() } : {}),
   });
 }
